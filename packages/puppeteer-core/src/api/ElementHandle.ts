@@ -749,9 +749,6 @@ export abstract class ElementHandle<
     checkCovered: boolean,
   ): Promise<Point & {coveredBy: string | null}> {
     const box = await this.#clickableBox(offset, checkCovered);
-    if (!box) {
-      throw new Error('Node is either not clickable or not an Element');
-    }
     const {coveredBy} = box;
     if (offset !== undefined) {
       return {
@@ -1227,15 +1224,37 @@ export abstract class ElementHandle<
   async #clickableBox(
     offset: Offset | undefined,
     checkCovered: boolean,
-  ): Promise<(BoundingBox & {coveredBy: string | null}) | null> {
+  ): Promise<BoundingBox & {coveredBy: string | null}> {
+    const notClickable = (reason: string) => {
+      return new Error(
+        `Node is either not clickable or not an Element: ${reason}`,
+      );
+    };
     // The covered check is only reliable when the click point is computed in
     // the frame of the element itself. For elements in child frames the point
     // is also clipped by the parent frames, which is not known here.
     const shouldCheckCovered = checkCovered && !this.frame.parentFrame();
-    const boxes = await this.evaluate(
+    const result = await this.evaluate(
       (element, offset, checkCovered) => {
         if (!(element instanceof Element)) {
-          return null;
+          return {reason: 'the node is not an Element'};
+        }
+        const rects = [...element.getClientRects()];
+        if (rects.length === 0) {
+          return {
+            reason:
+              'the element has no layout box (for example, display: none)',
+          };
+        }
+        if (
+          rects.every(rect => {
+            return rect.width < 1 || rect.height < 1;
+          })
+        ) {
+          const {width, height} = rects[0]!;
+          return {
+            reason: `the element is smaller than 1px (${width}x${height})`,
+          };
         }
         const root = element.getRootNode();
         const viewport =
@@ -1275,7 +1294,7 @@ export abstract class ElementHandle<
           height: number;
           coveredBy: string | null;
         }> = [];
-        for (const rect of element.getClientRects()) {
+        for (const rect of rects) {
           // Clip the rect to the viewport of the frame of the element. The
           // click point and the covered check are computed from this box.
           const x = Math.max(rect.x, 0);
@@ -1335,13 +1354,21 @@ export abstract class ElementHandle<
           const id = topElement.id ? `#${topElement.id}` : '';
           box.coveredBy = `<${topElement.localName}${id}>`;
         }
-        return boxes;
+        return {boxes};
       },
       offset,
       shouldCheckCovered,
     );
-    if (!boxes?.length) {
-      return null;
+    if (result.reason !== undefined) {
+      throw notClickable(result.reason);
+    }
+    const {boxes} = result;
+    if (
+      !boxes.some(box => {
+        return box.width >= 1 && box.height >= 1;
+      })
+    ) {
+      throw notClickable('the element is outside the viewport');
     }
     let frame = this.frame;
     let parentFrame: Frame | null | undefined;
@@ -1369,7 +1396,7 @@ export abstract class ElementHandle<
         };
       });
       if (!parentBox) {
-        return null;
+        throw notClickable('the element of a parent frame has no layout box');
       }
       for (const box of boxes) {
         box.x += parentBox.left;
@@ -1382,7 +1409,9 @@ export abstract class ElementHandle<
       return box.width >= 1 && box.height >= 1;
     });
     if (!box) {
-      return null;
+      throw notClickable(
+        'the element is outside the viewport of a parent frame',
+      );
     }
     return {
       x: box.x,
